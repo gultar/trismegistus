@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.hermes/
+PROJECT_NOTES.md
+*.bak
+gui/node_modules/
+gui/renderer/vendor/
+
+# local patch backups
+*.before-*
