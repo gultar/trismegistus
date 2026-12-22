@@ -96,6 +96,8 @@ def _env(ctx: ToolContext) -> dict:
 
 def _argv(ctx: ToolContext, command: str, workdir: str | None, persist: bool, venv=None) -> list[str]:
     """How to run *command*: bash on Linux/macOS, PowerShell on Windows (or when forced)."""
+    if ctx.state.get("remote") is not None:   # /ssh: on the remote machine, in its working directory
+        return ctx.state["remote"].argv(ctx, command, workdir, persist)
     if oscompat.IS_WINDOWS or ctx.cfg.get_path("agent.shell") == "powershell":
         exe = oscompat.powershell()
         if not exe:
@@ -305,6 +307,8 @@ class _BoundedOutput:
 
 def _python_env(ctx: ToolContext, command: str, workdir: str | None) -> tuple[str, Path | None, str]:
     """The project's virtualenv for this command (created on the first pip install)."""
+    if ctx.state.get("remote") is not None:   # never build a local venv inside the remote machine's files
+        return command, None, ""
     return pyenv.prepare(bool(ctx.cfg.get_path("agent.auto_venv", True)), command, Path(workdir or ctx.cwd))
 
 
@@ -355,6 +359,8 @@ def run_foreground(ctx: ToolContext, command: str, timeout: int, workdir: str | 
             interrupted = True
         if timed_out or interrupted:
             oscompat.kill_tree(proc.pid)
+            from .. import remote as _remote
+            _remote.kill_for(proc.args)
             break
         time.sleep(0.05)
     proc.wait()
@@ -363,6 +369,8 @@ def run_foreground(ctx: ToolContext, command: str, timeout: int, workdir: str | 
     ctx.state.get("tool_pids", set()).discard(proc.pid)
     output = buf.text().rstrip("\n")
     trash_note = ""
+    if persist and ctx.state.get("remote") is not None:
+        ctx.state["remote"].sync_cwd(ctx, _session_dir(ctx))
     if persist:
         try:
             ctx.cwd = (_session_dir(ctx) / "cwd").read_text().strip() or ctx.cwd
@@ -477,6 +485,8 @@ class BgProcess:
 
     def kill(self):
         oscompat.kill_tree(self.popen.pid, grace=0.3)
+        from .. import remote as _remote
+        _remote.kill_for(self.popen.args)
 
 
 def procs(ctx: ToolContext) -> dict[str, BgProcess]:
@@ -487,6 +497,9 @@ def kill_all(ctx: ToolContext) -> None:
     for p in procs(ctx).values():
         if p.popen.poll() is None:
             p.kill()
+    from .. import remote as _remote
+    if _remote.active(ctx) is not None:
+        _remote.disconnect(ctx)
     from . import askpass
     askpass.close(ctx)
 

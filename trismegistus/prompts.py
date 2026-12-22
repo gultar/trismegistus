@@ -154,6 +154,8 @@ def _shell_line(cfg: Config) -> str:
 
 
 def environment_block(cfg: Config, ctx: ToolContext) -> str:
+    if ctx.state.get("remote") is not None:   # /ssh
+        return ctx.state["remote"].environment_block(cfg, ctx)
     host = f"{platform.system()} ({platform.release()})"
     distro = _distro()
     desktop = os.environ.get("XDG_CURRENT_DESKTOP") or ("Hyprland" if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") else "")

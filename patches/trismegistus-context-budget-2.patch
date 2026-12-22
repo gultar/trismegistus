@@ -1,0 +1,222 @@
+diff --git a/tests/test_context_end.py b/tests/test_context_end.py
+new file mode 100644
+index 0000000..8ab4d88
+--- /dev/null
++++ b/tests/test_context_end.py
+@@ -0,0 +1,59 @@
++"""agent.compact_at sets the largest prompt; the rest of the context is the room for each reply.
++model.max_tokens auto sends no cap; a reply cut by the end of the context is reported as such."""
++from trismegistus import llm as llm_mod
++from trismegistus.agent import Agent
++from trismegistus.config import load_config
++from trismegistus.llm import Turn
++
++
++class UI:
++    def __init__(self):
++        self.events = []
++
++    def event(self, kind, **data):
++        self.events.append((kind, data))
++
++
++def _agent(tmp_path, ctx=100000, compact_at=80000, max_tokens="auto"):
++    cfg = load_config(str(tmp_path / "none.yaml"))
++    cfg["model"]["context_length"] = ctx
++    cfg["model"]["max_tokens"] = max_tokens
++    cfg["agent"]["compact_at"] = compact_at
++    return Agent(cfg, UI(), cwd=str(tmp_path))
++
++
++def test_compact_at_in_tokens_or_share(tmp_path):
++    assert _agent(tmp_path)._limits(100000)[0] == 80000
++    assert _agent(tmp_path, compact_at=0.8)._limits(100000)[0] == 80000
++    assert _agent(tmp_path, compact_at=99999)._limits(100000)[0] == 100000 - 4096   # always some room
++    assert _agent(tmp_path, compact_at=1000)._limits(100000)[0] == 20000            # never below 20 %
++
++
++def test_compact_at_auto_keeps_the_old_settings(tmp_path):
++    a = _agent(tmp_path, ctx=64000, compact_at="auto")
++    assert a._limits(64000)[0] == int(0.8 * 64000)
++
++
++def test_compact_at_follows_a_smaller_server_context(tmp_path):
++    # the context search found less than ctx_size: compaction point stays, replies get what is left
++    assert _agent(tmp_path, ctx=92000)._limits(92000)[0] == 80000
++
++
++def test_reply_cap(tmp_path):
++    assert llm_mod.reply_cap(_agent(tmp_path).cfg) == -1
++    assert llm_mod.reply_cap(_agent(tmp_path, max_tokens=0).cfg) == -1
++    assert llm_mod.reply_cap(_agent(tmp_path, max_tokens=20000).cfg) == 20000
++    a = _agent(tmp_path)
++    body = a.llm._body([{"role": "user", "content": "hi"}], [], None)
++    assert body["max_tokens"] == -1
++    assert a.llm._body([{"role": "user", "content": "hi"}], [], 3000)["max_tokens"] == 3000
++
++
++def test_context_end_vs_max_tokens(tmp_path):
++    auto = _agent(tmp_path)
++    assert auto._hit_context_end(Turn(finish_reason="length", prompt_tokens=80000, completion_tokens=19900), 100000)
++    assert auto._hit_context_end(Turn(finish_reason="length"), 100000)          # no cap: only the context
++    capped = _agent(tmp_path, max_tokens=20000)
++    assert not capped._hit_context_end(Turn(finish_reason="length", prompt_tokens=30000,
++                                            completion_tokens=20000), 100000)
++    assert not auto._hit_context_end(Turn(finish_reason="stop", prompt_tokens=99000, completion_tokens=999), 100000)
+diff --git a/trismegistus/agent.py b/trismegistus/agent.py
+index 1dfb49d..37edbfa 100644
+--- a/trismegistus/agent.py
++++ b/trismegistus/agent.py
+@@ -22,6 +22,7 @@ from . import loopguard, planmode, projectnotes
+ from .worklog import WorkLog
+ from . import promptfiles as pf
+ from .llm import LLM, LLMError, ToolCall, Turn
++from . import llm as llm_mod
+ from .prompts import DATE_RE, STEER_CLOSE, STEER_OPEN, build_system_prompt, date_note
+ from .tools import REGISTRY, ToolContext
+ from .tools.base import disabled_tools, in_trash, schema_without
+@@ -249,18 +250,31 @@ class Agent:
+         The prompt must leave room for the next reply — its thinking (up to the loop guard's budget)
+         plus the answer or tool call — so the limit is the smaller of compress_at × context and
+         context − that reserve. The verbatim tail is sized so a compaction frees real room."""
+-        share = float(self.cfg.get_path("agent.compress_at", 0.8) or 0.8)
+-        reserve = self.cfg.get_path("agent.reply_reserve", "auto")
+-        if reserve in (None, "auto"):
+-            budget = int(loopguard.settings(self.cfg).get("thinking_budget") or 0) or 6144
+-            reserve = min(budget + 2048, int(ctx_len * 0.35))
+-        limit = int(min(share * ctx_len, ctx_len - int(reserve)))
++        limit = self._compact_at(ctx_len)
++        if limit is None:
++            share = float(self.cfg.get_path("agent.compress_at", 0.8) or 0.8)
++            reserve = self.cfg.get_path("agent.reply_reserve", "auto")
++            if reserve in (None, "auto"):
++                budget = int(loopguard.settings(self.cfg).get("thinking_budget") or 0) or 6144
++                reserve = min(budget + 2048, int(ctx_len * 0.35))
++            limit = int(min(share * ctx_len, ctx_len - int(reserve)))
+         keep = self.cfg.get_path("agent.keep_recent_tokens", "auto")
+         fixed = self._estimate([self.messages[0]])  # system prompt + tool list
+         room = max(2000, limit - fixed - 3500)      # 3500: the summary and the facts list
+         keep = int(ctx_len * 0.25) if keep in (None, "auto") else int(keep)
+         return limit, max(1500, min(keep, int(room * 0.5)))
+ 
++    def _compact_at(self, ctx_len: int) -> Optional[int]:
++        """agent.compact_at as a prompt size in tokens: a number above 1 is tokens (80000), one up to 1 a
++        share of the context (0.8). None when unset/auto (compress_at and reply_reserve apply). Kept
++        between 20 % of the context and the context minus 4096, so a reply always has some room."""
++        raw = self.cfg.get_path("agent.compact_at", "auto")
++        if raw in (None, "", "auto"):
++            return None
++        value = float(raw)
++        tokens = int(value * ctx_len) if value <= 1 else int(value)
++        return max(int(ctx_len * 0.2), min(tokens, ctx_len - 4096))
++
+     def save(self) -> None:
+         data = {"id": self.session_id, "title": self.title, "cwd": self.ctx.cwd, "updated": time.time(),
+                 "messages": self.messages, "todos": self.ctx.state.get("todos", []), "summary": self._summary,
+@@ -991,9 +1005,21 @@ class Agent:
+             self.last_tok_s = turn.tok_per_s
+         self.ui.event("assistant_end", tokens=turn.completion_tokens, tok_s=turn.tok_per_s,
+                       context=self.last_prompt_tokens, ctx_len=ctx_len, seconds=time.monotonic() - t0,
+-                      finish=turn.finish_reason)
++                      finish="context" if self._hit_context_end(turn, ctx_len) else turn.finish_reason)
+         return turn
+ 
++    def _hit_context_end(self, turn: Turn, ctx_len: int) -> bool:
++        """True when a reply stopped with finish_reason "length" because the context was full, not because
++        it reached model.max_tokens (llama-server reports both as "length")."""
++        if turn.finish_reason != "length":
++            return False
++        cap = llm_mod.reply_cap(self.cfg)
++        if cap > 0 and turn.completion_tokens and turn.completion_tokens >= cap - 1:
++            return False
++        if turn.prompt_tokens:
++            return turn.prompt_tokens + turn.completion_tokens >= ctx_len - 256
++        return cap <= 0
++
+ 
+ def _prune_scratch(root: Path, days: float = 7) -> None:
+     """Session scratch folders (outputs, temp files) older than a week are removed."""
+diff --git a/trismegistus/default_config.yaml b/trismegistus/default_config.yaml
+index 606e2be..bb3e05f 100644
+--- a/trismegistus/default_config.yaml
++++ b/trismegistus/default_config.yaml
+@@ -4,8 +4,11 @@
+ model:
+   name: Qwen3.6-35B-A3B              # shown in the UI and in the system prompt
+   base_url: auto                     # auto = Trismegistus's own llama-server (server.host/port below)
+-  context_length: 64000              # must match server.ctx_size
+-  max_tokens: 16384                  # per reply (thinking + answer)
++  context_length: 64000              # set to llama-server's real context (-c) at every start
++  # Longest reply (thinking + answer), in tokens. auto = no cap: a reply may use all the context the
++  # prompt leaves free, which is at least context − agent.compact_at. A number lower than that room
++  # stops replies earlier; a higher one changes nothing (the end of the context comes first).
++  max_tokens: 16384
+   # Qwen's recommended values for coding with thinking on.
+   temperature: 0.6
+   top_p: 0.95
+@@ -106,8 +109,15 @@ agent:
+   # write a checkpoint summary; work_ledger then attaches facts recorded by code (your requests word
+   # for word, files touched, last commands, the model's last message), the todo list and the plan.
+   # Before 2026-10-28: compress_at 0.5 (loop guard), no trimming, no ledger, keep_recent_tokens 12000.
+-  compress_at: 0.8                   # share of the context the prompt may fill
+-  reply_reserve: auto                # tokens kept free for the reply (auto: thinking budget + 2048)
++  # How the context is shared. The prompt (system prompt, conversation, tool output) and the next
++  # reply (thinking + answer) must fit in it together. compact_at is the largest prompt: past it,
++  # Trismegistus trims or summarizes. What is left is the room for each reply:
++  #   context 100000, compact_at 80000  →  prompt up to 80000, replies up to 20000 tokens
++  # Higher compact_at = more history kept, shorter replies. Tokens (80000) or a share (0.8).
++  # auto: the two settings below decide instead.
++  compact_at: auto
++  compress_at: 0.8                   # (compact_at: auto) share of the context the prompt may fill
++  reply_reserve: auto                # (compact_at: auto) tokens kept free (auto: thinking budget + 2048)
+   keep_recent_tokens: auto           # recent part never trimmed or summarized (auto: 25 % of context)
+   prune_old_outputs: true            # trim old tool output before summarizing (false: summarize only)
+   keep_recent_reads: 3               # the latest read_file results stay whole, even past the recent part
+diff --git a/trismegistus/llm.py b/trismegistus/llm.py
+index 089c0d2..38e9b71 100644
+--- a/trismegistus/llm.py
++++ b/trismegistus/llm.py
+@@ -23,6 +23,16 @@ from .config import Config
+ MARKERS = ("<tool_call>", "<function=")
+ 
+ 
++def reply_cap(cfg) -> int:
++    """model.max_tokens as sent to llama-server: a number caps each reply (thinking + answer);
++    auto (or 0) = -1, no cap: a reply may use all the context the prompt leaves free."""
++    raw = (cfg.get("model") or {}).get("max_tokens", 16384)
++    if raw in (None, "", "auto") or str(raw).strip().lower() == "auto":
++        return -1
++    value = int(raw)
++    return value if value > 0 else -1
++
++
+ class LLMError(Exception):
+     def __init__(self, message: str, status: int = 0, context_overflow: bool = False, server_died: bool = False):
+         super().__init__(message)
+@@ -289,7 +299,7 @@ class LLM:
+             "temperature": m.get("temperature", 0.6), "top_p": m.get("top_p", 0.95),
+             "top_k": m.get("top_k", 20), "min_p": m.get("min_p", 0.0),
+             "presence_penalty": m.get("presence_penalty", 0.0),
+-            "max_tokens": max_tokens or m.get("max_tokens", 16384),
++            "max_tokens": max_tokens or reply_cap(self.cfg),
+             "chat_template_kwargs": {"enable_thinking": bool(m.get("thinking", True))},
+         }
+         if guard:
+diff --git a/trismegistus/tui/app.py b/trismegistus/tui/app.py
+index 61cb89a..cd9af0b 100644
+--- a/trismegistus/tui/app.py
++++ b/trismegistus/tui/app.py
+@@ -542,7 +542,12 @@ class HermesApp(App):
+         self._end_thinking()
+         self._refresh_header()
+         if finish == "length":
+-            self._line("The reply hit max_tokens and was cut off (raise model.max_tokens in config.yaml).", "error")
++            self._line("The reply reached model.max_tokens and was cut off (raise model.max_tokens, or set it "
++                       "to auto, in config.yaml).", "error")
++        elif finish == "context":
++            self._line(f"The reply used all the room left in the {ctx_len:,}-token context and was cut off. "
++                       "Room for a reply = context − agent.compact_at: lower agent.compact_at for longer replies.",
++                       "error")
+ 
+     def _ev_tool_start(self, id: str, name: str, label: str, emoji: str, args: dict) -> None:
+         self._end_thinking()

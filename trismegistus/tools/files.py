@@ -368,7 +368,8 @@ def search_files(args: dict, ctx: ToolContext) -> str:
         return error(f"Path not found: {root}")
     target = args.get("target", "content")
     limit, offset = int(args.get("limit") or 50), int(args.get("offset") or 0)
-    rg = shutil.which("rg")
+    from .. import remote as _remote
+    rg = _remote.rg(ctx) or shutil.which("rg")   # /ssh: ripgrep runs on the remote machine
     if target == "files":
         if rg:
             r = subprocess.run([rg, "--files", "--iglob", pattern if any(c in pattern for c in "*?[") else f"*{pattern}*", str(root)],

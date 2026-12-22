@@ -66,6 +66,9 @@ class ToolContext:
     state: dict = field(default_factory=dict)                             # per-session tool state
 
     def resolve(self, path: str) -> Path:
+        if self.state.get("remote") is not None:   # /ssh: paths are the remote machine's
+            from .. import remote
+            return remote.resolve(self, path)
         p = Path(path or ".").expanduser()
         return p if p.is_absolute() else Path(self.cwd) / p
 

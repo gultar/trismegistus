@@ -169,7 +169,11 @@ terminal's own selection.
 
 ### Conversations
 
-Every conversation is saved after each message in `~/.trismegistus/sessions/`. Ctrl+R (or
+Every conversation is saved in `~/.trismegistus/sessions/` as soon as you send its first message,
+then after each compaction, at the end of each reply, every minute during a long run
+(`agent.autosave_seconds`), and when you quit, start `/new`, switch conversations or the terminal is
+closed or killed. Each save replaces the file in one step, so a crash or power cut keeps the last
+complete save; tool calls still running at that moment are marked as unfinished. Ctrl+R (or
 `/resume`) opens the list, newest first, with a preview of the selected one (folder, first
 question, last answer):
 

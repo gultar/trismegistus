@@ -4,8 +4,12 @@
 model:
   name: Qwen3.6-35B-A3B              # shown in the UI and in the system prompt
   base_url: auto                     # auto = Trismegistus's own llama-server (server.host/port below)
-  context_length: 64000              # must match server.ctx_size
-  max_tokens: 16384                  # per reply (thinking + answer)
+  # Fallback only: Trismegistus uses the context llama-server really has (server.ctx_size, or what
+  # the context search found, or what an external server reports). No need to set it.
+  context_length: 64000
+  # Longest reply (thinking + answer), in tokens. Keep it at most context - agent.compact_at: past
+  # that, the end of the context stops a reply first and this setting changes nothing.
+  max_tokens: 16384
   # Qwen's recommended values for coding with thinking on.
   temperature: 0.6
   top_p: 0.95
@@ -98,6 +102,12 @@ agent:
   date_in_messages: true
   plan_max_steps: 20                 # /plan: after this many investigation steps, the plan is written
   max_iterations: 150                # tool-calling rounds per user message
+  # Conversations are saved (~/.trismegistus/sessions/<id>.json) when you send a message (the first one
+  # creates the file), after each trim or compaction, at the end of each reply, when you quit, /new,
+  # switch conversations or the terminal is closed or killed (SIGHUP/SIGTERM), and during a long run
+  # every this-many seconds. 0 = after every tool round. Each save replaces the file in one step, so a
+  # crash or power cut keeps the last complete save.
+  autosave_seconds: 60
   # Context. Past thinking is not sent back, so it does not count. When the prompt grows past
   # compress_at × context (or leaves less than reply_reserve tokens for the next reply's thinking and
   # answer), Trismegistus first trims old tool output — file contents and command output older than
@@ -106,7 +116,14 @@ agent:
   # write a checkpoint summary; work_ledger then attaches facts recorded by code (your requests word
   # for word, files touched, last commands, the model's last message), the todo list and the plan.
   # Before 2026-10-28: compress_at 0.5 (loop guard), no trimming, no ledger, keep_recent_tokens 12000.
-  compress_at: 0.8                   # share of the context the prompt may fill
+  # How the context is shared. The prompt (system prompt, conversation, tool output) and the next
+  # reply (thinking + answer) must fit in it together. compact_at is the largest prompt: past it,
+  # Trismegistus trims or summarizes. What is left is the room for each reply:
+  #   context 100000, compact_at 80000  ->  prompt up to 80000, replies up to 20000 tokens
+  # Higher = more history kept, shorter replies. Tokens (80000) or a share (0.8). auto: the two
+  # settings below decide instead.
+  compact_at: auto
+  compress_at: 0.8                   # (compact_at: auto) share of the context the prompt may fill
   reply_reserve: auto                # tokens kept free for the reply (auto: thinking budget + 2048)
   keep_recent_tokens: auto           # recent part never trimmed or summarized (auto: 25 % of context)
   prune_old_outputs: true            # trim old tool output before summarizing (false: summarize only)

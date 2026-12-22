@@ -45,6 +45,7 @@ HELP = """Commands
   /new              start a fresh session              /resume [id]   conversations: open, rename, delete (Ctrl+R)
   /rename <title>   rename this conversation
   /retry            re-run your last message           /undo          drop the last exchange
+  /ssh user@host[:path]   work on a remote machine (all tools act there) · /ssh off · /ssh status
   /compress         compact the context now            /usage         context and speed
   /cwd <dir>        change the working directory       /think on|off  model thinking
   /yolo             toggle command approvals           /memory        show memory + user profile
@@ -162,13 +163,16 @@ class HermesApp(App):
         # Closing the terminal window (SIGHUP) or a kill (SIGTERM) quits like Ctrl+Q: the server is
         # stopped too. Headless (Telegram), Ctrl+C as well.
         sigs = [getattr(signal, n) for n in ("SIGHUP", "SIGTERM") if hasattr(signal, n)]   # no SIGHUP on Windows
+        # The conversation is saved first, right in the handler: at a shutdown, systemd sends SIGTERM and
+        # SIGKILLs whatever is still running a few seconds later, before a slow quit gets to it.
         for sig in sigs + ([signal.SIGINT] if self.headless else []):
             try:
-                loop.add_signal_handler(sig, lambda: self.run_worker(self.action_quit(), group="quit"))
+                loop.add_signal_handler(sig, self._quit_on_signal)
             except (NotImplementedError, RuntimeError, AttributeError, ValueError):
                 pass
+        import atexit
+        atexit.register(self._save_at_exit)   # any other way out (exception, sys.exit) still saves
         if self.start_server:
-            import atexit
             atexit.register(self._last_resort)
         if self.resume_id == PICK:
             self.call_after_refresh(lambda: self.run_worker(self.action_resume()))
@@ -222,7 +226,8 @@ class HermesApp(App):
         except NoMatches:   # quitting: the header is gone
             return
         used, total = self.agent.context_usage()
-        cwd = self.agent.ctx.cwd.replace(str(Path.home()), "~")
+        from .. import remote as _remote
+        cwd = _remote.header_cwd(self.agent.ctx) or self.agent.ctx.cwd.replace(str(Path.home()), "~")
         header.render_state(
             getattr(self, "served_model", "") or self.cfg.get_path("model.name", "local"), self.server.status,
             used, total, self.agent.last_tok_s,
@@ -543,6 +548,10 @@ class HermesApp(App):
         self._refresh_header()
         if finish == "length":
             self._line("The reply hit max_tokens and was cut off (raise model.max_tokens in config.yaml).", "error")
+        elif finish == "context":
+            self._line(f"The reply used all the room left in the {ctx_len:,}-token context and was cut off. "
+                       "Room for a reply = context - agent.compact_at: lower agent.compact_at for longer replies.",
+                       "error")
 
     def _ev_tool_start(self, id: str, name: str, label: str, emoji: str, args: dict) -> None:
         self._end_thinking()
@@ -1126,6 +1135,10 @@ class HermesApp(App):
     async def _command(self, line: str) -> None:
         cmd, _, arg = line[1:].partition(" ")
         cmd, arg = cmd.lower(), arg.strip()
+        if cmd == "ssh":   # work on a remote machine (trismegistus/remote.py)
+            from . import sshcmd
+            await sshcmd.command(self, arg)
+            return
         if cmd in ("skin", "skins", "style", "styles"):
             from . import skins as _skins
             _skins.command(self, arg)
@@ -1319,7 +1332,8 @@ class HermesApp(App):
             self._line(f"Context {used:,} / {total:,} tokens ({100 * used / total:.0f}%) · last speed "
                        f"{self.agent.last_tok_s:.1f} tok/s · {len(self.agent.messages)} messages")
         elif cmd == "cwd":
-            path = Path(arg or "~").expanduser().resolve()
+            path = (self.agent.ctx.resolve(arg or "~") if self.agent.ctx.state.get("remote") is not None
+                    else Path(arg or "~").expanduser().resolve())
             if not path.is_dir():
                 self._line(f"Not a directory: {path}", "error")
             else:
@@ -1518,6 +1532,7 @@ class HermesApp(App):
         self._line("Removed your last message and everything after it from the conversation.", "ok")
 
     def _load(self, data: dict) -> None:
+        self.agent.autosave(force=True)   # the conversation being left
         self.agent.load(data)
         self.log_view.remove_children()
         for m in self.agent.messages[1:]:
@@ -1619,6 +1634,7 @@ class HermesApp(App):
             del self.agent._schema_tokens
 
     async def action_new_session(self) -> None:
+        self.agent.autosave(force=True)   # the one being left, as it is right now
         if self.agent.busy:
             self.agent.interrupt()
             await asyncio.sleep(0.3)
@@ -1687,7 +1703,18 @@ class HermesApp(App):
                    else "Command approvals on: Hermes asks before dangerous commands.", "error" if mode == "off" else "ok")
         self._refresh_header()
 
+    def _quit_on_signal(self) -> None:
+        self.agent.autosave(force=True)
+        self.run_worker(self.action_quit(), group="quit")
+
+    def _save_at_exit(self) -> None:
+        try:
+            self.agent.autosave(force=True)
+        except Exception:
+            pass
+
     async def action_quit(self) -> None:
+        self.agent.autosave(force=True)   # first: nothing below may run to the end
         if self.telegram:
             await self.telegram.stop("⚪ Trismegistus quit.")
             self.telegram = None
@@ -1701,6 +1728,7 @@ class HermesApp(App):
             self._quitting = True  # a second Ctrl+Q quits at once
             self._line("Updating the project notes before quitting… (Esc skips, Ctrl+Q again quits now)")
             await self.agent.notes_now("session end")
+        self.agent.autosave(force=True)   # with the [interrupted] reply, if there was one
         await self.agent.shutdown()
         await self._stop_server_on_exit()
         self.exit()

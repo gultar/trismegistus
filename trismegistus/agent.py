@@ -27,6 +27,7 @@ from .tools import REGISTRY, ToolContext
 from .tools.base import disabled_tools, in_trash, schema_without
 from .tools.memory import MemoryStore
 from .tools.terminal import kill_all
+from . import remote
 
 REVIEW_TOOLS = ("skills_list", "skill_view", "skill_manage")
 
@@ -105,6 +106,7 @@ class Agent:
         self.iters_since_review = 0
         self.iters_since_notes = 0   # tool calls since the project notes were last updated
         self.reviewing = False
+        self._last_save: Optional[float] = None   # time.monotonic() of the last save (autosave interval)
 
     # ── thread → loop bridges for tools ────────────────────────────────
     def _approve_from_thread(self, command: str, reason: str) -> str:
@@ -192,7 +194,7 @@ class Agent:
                         parts.append({"type": "image_url", "image_url": {"url": url}})
                 w["content"] = parts if len(parts) > 1 else w["content"]
             out.append(w)
-        return out
+        return remote.wire(self, out)
 
     def _attach_pending_images(self) -> None:
         """Images from this round's screenshot/view_image calls: one message, shown to the model once."""
@@ -249,26 +251,85 @@ class Agent:
         The prompt must leave room for the next reply — its thinking (up to the loop guard's budget)
         plus the answer or tool call — so the limit is the smaller of compress_at × context and
         context − that reserve. The verbatim tail is sized so a compaction frees real room."""
-        share = float(self.cfg.get_path("agent.compress_at", 0.8) or 0.8)
-        reserve = self.cfg.get_path("agent.reply_reserve", "auto")
-        if reserve in (None, "auto"):
-            budget = int(loopguard.settings(self.cfg).get("thinking_budget") or 0) or 6144
-            reserve = min(budget + 2048, int(ctx_len * 0.35))
-        limit = int(min(share * ctx_len, ctx_len - int(reserve)))
+        limit = self._compact_at(ctx_len)
+        if limit is None:
+            share = float(self.cfg.get_path("agent.compress_at", 0.8) or 0.8)
+            reserve = self.cfg.get_path("agent.reply_reserve", "auto")
+            if reserve in (None, "auto"):
+                budget = int(loopguard.settings(self.cfg).get("thinking_budget") or 0) or 6144
+                reserve = min(budget + 2048, int(ctx_len * 0.35))
+            limit = int(min(share * ctx_len, ctx_len - int(reserve)))
         keep = self.cfg.get_path("agent.keep_recent_tokens", "auto")
         fixed = self._estimate([self.messages[0]])  # system prompt + tool list
         room = max(2000, limit - fixed - 3500)      # 3500: the summary and the facts list
         keep = int(ctx_len * 0.25) if keep in (None, "auto") else int(keep)
         return limit, max(1500, min(keep, int(room * 0.5)))
 
-    def save(self) -> None:
+    def _compact_at(self, ctx_len: int) -> Optional[int]:
+        """agent.compact_at as a prompt size in tokens: a number above 1 is tokens (80000), one up to 1 a
+        share of the context (0.8). None when unset/auto (compress_at and reply_reserve apply). Kept
+        between 20 % of the context and the context minus 4096, so a reply always has some room."""
+        raw = self.cfg.get_path("agent.compact_at", "auto")
+        if raw in (None, "", "auto"):
+            return None
+        value = float(raw)
+        tokens = int(value * ctx_len) if value <= 1 else int(value)
+        return max(int(ctx_len * 0.2), min(tokens, ctx_len - 4096))
+
+    def _messages_to_save(self) -> list[dict]:
+        """The conversation as it can be resumed. Tool calls whose results are not in yet (a save in the
+        middle of a tool round: quit, kill, autosave) get a placeholder result, so the history stays valid."""
+        msgs = self.messages
+        last = next((i for i in range(len(msgs) - 1, -1, -1)
+                     if msgs[i].get("role") == "assistant" and msgs[i].get("tool_calls")), None)
+        if last is None:
+            return msgs
+        answered = {m.get("tool_call_id") for m in msgs[last + 1:] if m.get("role") == "tool"}
+        missing = [c for c in msgs[last]["tool_calls"] if c.get("id") not in answered]
+        if not missing:
+            return msgs
+        filler = [{"role": "tool", "tool_call_id": c.get("id"), "name": (c.get("function") or {}).get("name", ""),
+                   "content": "(no result: Trismegistus was stopped before this tool call finished)"}
+                  for c in missing]
+        at = last + 1
+        while at < len(msgs) and msgs[at].get("role") == "tool":   # after the results that are in
+            at += 1
+        return msgs[:at] + filler + msgs[at:]
+
+    def save(self) -> bool:
+        """Write the conversation to ~/.trismegistus/sessions/<id>.json. Nothing is written before the
+        first message you send (an empty session never shows up in /resume). The file is written to a
+        temporary file, flushed to disk and then swapped in, so a crash or power cut leaves either the
+        previous save or this one, never a half-written file. Returns whether it was written."""
+        if not any(m.get("role") == "user" for m in self.messages):
+            return False
         data = {"id": self.session_id, "title": self.title, "cwd": self.ctx.cwd, "updated": time.time(),
-                "messages": self.messages, "todos": self.ctx.state.get("todos", []), "summary": self._summary,
-                "mode": self.mode, "plan_task": self.plan_task, "plan_text": self.plan_text,
-                "plan_written": self.plan_written, "worklog": self.worklog.to_dict(),
+                "messages": self._messages_to_save(), "todos": self.ctx.state.get("todos", []),
+                "summary": self._summary, "mode": self.mode, "plan_task": self.plan_task,
+                "plan_text": self.plan_text, "plan_written": self.plan_written, "worklog": self.worklog.to_dict(),
                 "active_request": self._active_request, "iters_since_notes": self.iters_since_notes}
         path = self.home / "sessions" / f"{self.session_id}.json"
-        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")   # not *.json: never listed as a session
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, ensure_ascii=False))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        self._last_save = time.monotonic()
+        return True
+
+    def autosave(self, force: bool = False) -> bool:
+        """Save now if agent.autosave_seconds have passed since the last save (or *force*). Never raises:
+        a full disk must cost a save, not the turn."""
+        every = float(self.cfg.get_path("agent.autosave_seconds", 60) or 0)
+        if not force and every > 0 and self._last_save is not None and time.monotonic() - self._last_save < every:
+            return False
+        try:
+            return bool(self.save())
+        except Exception as exc:   # also a bug: quitting must go on
+            self.ui.event("status", text=f"could not save the conversation: {exc}")
+            return False
 
     def load(self, data: dict) -> None:
         self.session_id = data["id"]
@@ -486,7 +547,7 @@ class Agent:
                 self.ctx.state.setdefault("read_cache", {}).clear()
                 self.last_prompt_tokens = after
                 self.ui.event("pruned", items=items, before=before, after=after)
-                self.save()
+                self.autosave(force=True)
                 return True
             trimmed, self.messages = self.messages, original
         else:
@@ -535,7 +596,7 @@ class Agent:
         self._measured = None
         self.last_prompt_tokens = self._estimate()
         self.ui.event("compacted", reason=reason, summary=summary, removed=len(middle))
-        self.save()
+        self.autosave(force=True)
         return True
 
     # ── tools ───────────────────────────────────────────────────────────
@@ -604,7 +665,7 @@ class Agent:
             self.ui.event("tool_start", id=call.id, name=call.name, label=label, emoji=tool.emoji if tool else "?",
                           args=call.parsed or {})
             t0 = time.monotonic()
-            result = await asyncio.to_thread(self._run_tool_sync, call)
+            result = remote.display(self.ctx, await asyncio.to_thread(self._run_tool_sync, call))
             try:
                 d = json.loads(result)
                 ok = d.get("success") is not False and not d.get("error") and d.get("exit_code", 0) in (0, None)
@@ -663,6 +724,7 @@ class Agent:
             msg["content"] += date_note()
             msg["_date"] = today
         self.messages.append(msg)
+        self.autosave(force=True)   # the first message creates the session file
         max_iter = int(self.cfg.get_path("agent.max_iterations", 150))
         ctx_len = int(self.cfg.get_path("model.context_length", 64000))
         guard = loopguard.settings(self.cfg)
@@ -676,6 +738,7 @@ class Agent:
             if await self.llm.probe_vision() != had_vision and hasattr(self, "_schema_tokens"):
                 del self._schema_tokens  # the tool list changed
             for iteration in range(max_iter + 1):
+                self.autosave()   # every agent.autosave_seconds during a long run (all results are in here)
                 limit, _ = self._limits(ctx_len)
                 if self._context_tokens() > limit:
                     await self.compact()
@@ -790,7 +853,7 @@ class Agent:
             self.busy = False
             self._cancel.clear()
             self.ctx.state["cancel"].clear()
-            self.save()
+            self.autosave(force=True)
             self.ui.event("idle")
 
     # ── skill review (Hermes' background review, run in the foreground on one local server) ──
@@ -991,8 +1054,23 @@ class Agent:
             self.last_tok_s = turn.tok_per_s
         self.ui.event("assistant_end", tokens=turn.completion_tokens, tok_s=turn.tok_per_s,
                       context=self.last_prompt_tokens, ctx_len=ctx_len, seconds=time.monotonic() - t0,
-                      finish=turn.finish_reason)
+                      finish="context" if self._hit_context_end(turn, ctx_len) else turn.finish_reason)
         return turn
+
+    def _hit_context_end(self, turn: Turn, ctx_len: int) -> bool:
+        """True when a reply stopped with finish_reason "length" because the context was full, not because
+        it reached model.max_tokens (llama-server reports both as "length")."""
+        if turn.finish_reason != "length":
+            return False
+        try:
+            cap = int(self.cfg.get_path("model.max_tokens", 16384) or 0)
+        except (TypeError, ValueError):
+            cap = 0
+        if cap > 0 and turn.completion_tokens >= cap - 1:
+            return False
+        if turn.prompt_tokens:
+            return turn.prompt_tokens + turn.completion_tokens >= ctx_len - 256
+        return bool(turn.completion_tokens) or cap <= 0
 
 
 def _prune_scratch(root: Path, days: float = 7) -> None:
