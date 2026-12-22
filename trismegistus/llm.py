@@ -38,6 +38,7 @@ class ToolCall:
     arguments: str  # raw JSON text as produced by the model
     parsed: Optional[dict] = None
     parse_error: str = ""
+    cut: bool = False   # a write_file cut off by the length limit: parsed holds the lines that were written
 
     def as_message(self) -> dict:
         return {"id": self.id, "type": "function", "function": {"name": self.name, "arguments": self.arguments}}
@@ -83,6 +84,89 @@ def parse_arguments(raw: str) -> tuple[Optional[dict], str]:
     except json.JSONDecodeError as exc:
         return None, f"{exc.msg} at line {exc.lineno} column {exc.colno}"
     return None, "arguments must be a JSON object"
+
+
+def repair_cut_json(raw: str) -> dict:
+    """What can be read of a JSON object that stops in the middle: the open string and brackets are closed;
+    an unfinished key or number is dropped. {} when nothing can be."""
+    text = (raw or "").strip()
+    if not text.startswith("{"):
+        return {}
+    closers, in_str, esc, last_comma = [], False, False, -1
+    for i, ch in enumerate(text):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch in "{[":
+            closers.append("}" if ch == "{" else "]")
+        elif ch in "}]" and closers:
+            closers.pop()
+        elif ch == "," and len(closers) == 1:
+            last_comma = i
+    end = "".join(reversed(closers))
+    tries = [text[:len(text) - k] + '"' + end for k in range(7)] if in_str else [text + end]   # 6: a cut \uXXXX
+    if last_comma > 0:
+        tries.append(text[:last_comma] + "}")
+    for t in tries:
+        try:
+            val = json.loads(t)
+        except ValueError:
+            continue
+        if isinstance(val, dict):
+            # half of a surrogate pair (an emoji cut in two) cannot be written to a file
+            return {k: re.sub(r"[\ud800-\udfff]", "", v) if isinstance(v, str) else v for k, v in val.items()}
+    return {}
+
+
+def valid_history(messages: list[dict]) -> list[dict]:
+    """The conversation with every tool call's arguments as a valid JSON object. llama-server refuses the whole
+    request (HTTP 500, "Failed to parse tool call arguments as JSON") for one call that was cut off."""
+    out = []
+    for m in messages:
+        calls = m.get("tool_calls")
+        if calls:
+            fixed = []
+            for tc in calls:
+                fn = tc.get("function") or {}
+                raw = fn.get("arguments")
+                try:
+                    good = isinstance(json.loads(raw), dict)
+                except (TypeError, ValueError):
+                    good = False
+                if not good:
+                    args, _ = parse_arguments(raw) if isinstance(raw, str) else (raw, "")
+                    if not isinstance(args, dict):
+                        args = repair_cut_json(raw if isinstance(raw, str) else "")
+                    tc = {**tc, "function": {**fn, "arguments": json.dumps(args, ensure_ascii=False)}}
+                fixed.append(tc)
+            m = {**m, "tool_calls": fixed}
+        out.append(m)
+    return out
+
+
+def keep_cut_write(call: "ToolCall", text: str) -> None:
+    """A write_file that hit the length limit: keep its complete lines (call.cut) instead of losing them all.
+    *text* is the reply as written, for calls the model writes as text (<parameter=content>…)."""
+    if call.name != "write_file" or call.parsed is not None:
+        return
+    args = repair_cut_json(call.arguments)
+    if "content" not in args and (m := re.search(r"<parameter=content>\n?((?:(?!</parameter>).)*)$", text, re.S)):
+        args["content"] = m.group(1)
+    path, content = args.get("path"), args.get("content")
+    if not isinstance(path, str) or not path or not isinstance(content, str):
+        return
+    content = content[:content.rfind("\n") + 1]      # the last line is unfinished
+    if content.count("\n") < 20:
+        return                                        # little is lost: writing it again is simpler
+    call.parsed = {"path": path, "content": content}
+    call.arguments = json.dumps(call.parsed, ensure_ascii=False)
+    call.parse_error, call.cut = "", True
 
 
 def _coerce(value: str, schema: dict) -> Any:
@@ -284,7 +368,7 @@ class LLM:
         m = self.cfg["model"]
         guard = guard_settings(self.cfg)
         body = {
-            "model": m.get("name", "local"), "messages": messages, "stream": True,
+            "model": m.get("name", "local"), "messages": valid_history(messages), "stream": True,
             "stream_options": {"include_usage": True},
             "temperature": m.get("temperature", 0.6), "top_p": m.get("top_p", 0.95),
             "top_k": m.get("top_k", 20), "min_p": m.get("min_p", 0.0),
@@ -481,6 +565,7 @@ class LLM:
                                                 arguments=slot["arguments"] or "{}", parsed=parsed, parse_error=err))
         schemas = {t["function"]["name"]: t["function"] for t in tools or []}
         cut_off = turn.finish_reason in ("length", "error", "loop")
+        written = turn.content
         if not turn.tool_calls and any(mk in turn.content for mk in MARKERS):
             turn.content, turn.tool_calls = extract_inline_tool_calls(turn.content, schemas, cut_off=cut_off)
         if not turn.tool_calls and tools and not turn.content.strip():
@@ -492,4 +577,6 @@ class LLM:
                 if calls and all(c.name in schemas for c in calls):
                     turn.reasoning = turn.reasoning[:start].rstrip()
                     turn.tool_calls = calls
+        if turn.finish_reason in ("length", "error") and turn.tool_calls:
+            keep_cut_write(turn.tool_calls[-1], written)
         return turn

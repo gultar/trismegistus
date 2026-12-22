@@ -102,6 +102,9 @@ def disabled_tools(cfg: Config) -> set[str]:
     from .. import promptfiles
     if promptfiles.STYLE == "compact":
         off.add("skills_list")  # the skills index is in the system prompt; skill_view loads one
+    from .. import oscompat
+    if oscompat.IS_WINDOWS:
+        off.add("ssh")          # Windows' ssh cannot keep a shared connection open
     from ..helpers import configured
     if not configured(cfg):
         off.add("delegate")     # no helper to delegate to: the tool does not exist

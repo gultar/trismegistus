@@ -47,11 +47,12 @@ class WorkLog:
             rec = self.files.setdefault(path, {})
             kind = {"read_file": "read", "patch": "edited"}.get(name) or ("created" if d.get("created") else "edited")
             rec[kind] = rec.get(kind, 0) + 1
-        elif name == "terminal" and args.get("command"):
+        elif name in ("terminal", "ssh") and args.get("command"):
             code = d.get("exit_code", "?") if d else "?"
             if d.get("session_id") and d.get("exit_code") is None:
                 code = f"background {d['session_id']}"
-            self.commands.append((" ".join(str(args["command"]).split())[:200], code))
+            where = f"[ssh {args.get('host')}] " if name == "ssh" else ""
+            self.commands.append((where + " ".join(str(args["command"]).split())[:200], code))
             self.commands = self.commands[-COMMANDS_KEPT:]
 
     def add_requests(self, messages: list[dict]) -> None:

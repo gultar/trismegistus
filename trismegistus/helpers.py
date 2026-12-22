@@ -383,6 +383,9 @@ def _run_tool(call, sub, allowed: set) -> str:
         return json.dumps({"success": False, "error": f"Your arguments for {call.name} were not valid JSON "
                            f"({call.parse_error}). Send the call again with a valid JSON object."})
     try:
+        if call.cut:
+            from .tools.files import write_cut_file
+            return write_cut_file(call.parsed, sub)
         return REGISTRY[call.name].handler(call.parsed, sub)
     except Exception as exc:  # a tool bug costs one result, never the helper run
         return json.dumps({"success": False, "error": f"{type(exc).__name__}: {exc}"})

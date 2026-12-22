@@ -10,6 +10,7 @@ def remote_tool(args: dict, ctx: ToolContext) -> str:
     from .. import remote
     action = str(args.get("action") or "status").lower()
     link = remote.active(ctx)
+    from .ssh_tool import refused, refuse
     if action == "status":
         if link is None:
             return ok(connected=False, note="Working on the user's own computer.")
@@ -22,12 +23,16 @@ def remote_tool(args: dict, ctx: ToolContext) -> str:
     target = str(args.get("target") or "").strip()
     if not target:
         return error("remote connect: give target, like user@host or user@host:/path.")
+    if (why := refused(ctx, target.partition(":")[0])):
+        return error(why)
     if ctx.cfg.get_path("agent.approvals", "smart") != "off":
         verdict = ctx.approve(f"ssh {target}", "connects to a remote machine: every tool will then act on it")
         if verdict not in ("once", "session"):
             return error("The user did not allow connecting to that machine.")
     try:
         link = remote.connect(ctx, target)
+    except remote.LoginRefused as exc:
+        return error(refuse(ctx, target.partition(":")[0], str(exc)))
     except remote.RemoteError as exc:
         return error(str(exc))
     return ok(connected=link.target, os=link.info.get("os") or link.info.get("uname", ""),
@@ -39,10 +44,10 @@ def remote_tool(args: dict, ctx: ToolContext) -> str:
 register(Tool(
     name="remote", emoji="⇄",
     schema={"name": "remote", "description": (
-        "Work on a remote machine over SSH. connect makes the remote machine the workspace: afterwards "
-        "terminal, read_file, write_file, patch and search_files all act ON THAT MACHINE, with its paths — "
-        "never write Python or ssh workarounds for it. Use connect only when the user asks to work on another "
-        "machine; the user approves it. disconnect returns to the user's computer."),
+        "Move the whole session to a remote machine: afterwards terminal, read_file, write_file, patch and "
+        "search_files all act ON THAT MACHINE, with its paths, and the user's computer is out of reach until "
+        "disconnect. For editing a project that lives there. To run commands there or copy files, use ssh. "
+        "Only when the user asks for it; the user approves it."),
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["connect", "disconnect", "status"]},
             "target": {"type": "string", "description": "user@host, an ~/.ssh/config name, or user@host:/path (connect)."},

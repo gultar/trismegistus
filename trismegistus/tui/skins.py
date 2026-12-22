@@ -143,7 +143,7 @@ DEFAULT = "lapis"
 # alchemical: the elements and principles (needs a font with the Alchemical Symbols block, e.g. Noto Sans
 # Symbols); basic: only ☿ (Mercury = Hermes, the messenger), which nearly every font has; off: the originals.
 ALCHEMICAL = {
-    "terminal": "🜂", "process_manage": "🜍", "web_search": "🜁", "web_extract": "🜁", "browser": "🜁",
+    "terminal": "🜂", "ssh": "🜂", "process_manage": "🜍", "web_search": "🜁", "web_extract": "🜁", "browser": "🜁",
     "read_file": "🜄", "search_files": "🜄", "list_files": "🜄", "list_dir": "🜄",
     "write_file": "🜃", "replace_text": "🜃", "edit_file": "🜃", "patch": "🜃", "delete_text": "🜃",
     "memory": "🜔", "notes": "🜔", "todo_list": "☉", "delegate": "☿", "clarify": "☽",

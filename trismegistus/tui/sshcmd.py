@@ -47,7 +47,8 @@ async def command(app, arg: str) -> None:
         _rebuild(app)
         app._line(msg, "ok")
         return
-    agent.loop = agent.loop or asyncio.get_running_loop()   # the password box needs it
+    agent.loop = asyncio.get_running_loop()   # the password box needs it
+    agent.ctx.state["cancel"].clear()         # an earlier Esc is not about this login
     app._line(f"Connecting to {word}…", "help")
     app._hint(f"Connecting to {word}… (a password, if asked, goes in the masked box)")
     try:

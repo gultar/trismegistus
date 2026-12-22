@@ -263,6 +263,27 @@ def write_file(args: dict, ctx: ToolContext) -> str:
     return ok(**result)
 
 
+def write_cut_file(args: dict, ctx: ToolContext) -> str:
+    """Save what the model wrote of a file before its reply hit the length limit. A file that already exists
+    is never replaced by half of its new version: the lines go to a new file next to it."""
+    path = ctx.resolve(args["path"])
+    target, n = path, 0
+    while target.exists():
+        n += 1
+        target = path.with_name(f"{path.name}.part{n}")
+    result = json.loads(write_file({"path": str(target), "content": args["content"]}, ctx))
+    if result.get("error"):
+        return json.dumps(result, ensure_ascii=False)
+    lines = result["lines"]
+    note = (f"INCOMPLETE FILE: your reply hit the length limit. The {lines} complete lines you wrote are saved in "
+            f"{target}. Do not write them again. Add the rest from line {lines + 1} with patch: path=\"{target}\", "
+            f"start_line={lines + 1}, end_line={lines}, new_string=the next part. Use several patches if much is left.")
+    if n:
+        note += f" {path} already existed and is unchanged: once the new version is complete, move it there."
+    result.pop("syntax_error", None)
+    return json.dumps({**result, "incomplete": True, "note": note}, ensure_ascii=False)
+
+
 # ── patch ─────────────────────────────────────────────────────────────────
 def _numbered(lines: list[str], first: int, last: int) -> str:
     a, b = max(1, first), min(len(lines), last)

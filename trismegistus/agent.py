@@ -26,7 +26,7 @@ from .prompts import DATE_RE, STEER_CLOSE, STEER_OPEN, build_system_prompt, date
 from .tools import REGISTRY, ToolContext
 from .tools.base import disabled_tools, in_trash, schema_without
 from .tools.memory import MemoryStore
-from .tools.terminal import kill_all
+from .tools.terminal import kill_all, ssh_workaround
 from . import remote
 
 REVIEW_TOOLS = ("skills_list", "skill_view", "skill_manage")
@@ -617,9 +617,17 @@ class Agent:
             return json.dumps({"success": False, "error": f"Plan mode: {call.name} is disabled — nothing may be "
                                "changed while planning. Put this change in the plan's Steps instead; the user "
                                "types /build to carry the plan out."})
-        if planning and call.name == "terminal" and call.parsed is not None:
+        if call.name == "terminal" and call.parsed is not None and not call.id.startswith("bang_") \
+                and "ssh" not in disabled_tools(self.cfg) \
+                and ssh_workaround(str(call.parsed.get("command") or ""), self.ctx.cwd):
+            return json.dumps({"success": False, "error": "Not run: this types an SSH password from a script. Use the "
+                               "ssh tool instead: ssh(host=\"user@host\", command=\"...\"). The user types the password in "
+                               "a masked box once and the connection stays open. Never put a password in a command."})
+        if planning and call.name in ("terminal", "ssh") and call.parsed is not None:
             command = str(call.parsed.get("command") or "")
-            if not planmode.read_only_command(command) and self.cfg.get_path("agent.approvals", "smart") != "off":
+            if call.name == "ssh" and call.parsed.get("action") in ("upload", "download"):
+                command = f"scp ({call.parsed['action']}) {call.parsed.get('local')} {call.parsed.get('remote')}"
+            if command and not planmode.read_only_command(command) and self.cfg.get_path("agent.approvals", "smart") != "off":
                 verdict = self.ctx.approve(command, "plan mode: this command may change something")
                 if verdict not in ("once", "session"):
                     return json.dumps({"success": False, "error": "Plan mode: the user did not allow this "
@@ -648,6 +656,9 @@ class Agent:
         ctx = self.ctx
         ctx.progress = progress
         try:
+            if call.cut:
+                from .tools.files import write_cut_file
+                return write_cut_file(call.parsed, ctx)
             args = {**call.parsed, "_call_id": call.id} if call.name == "read_file" else call.parsed
             return tool.handler(args, ctx)
         except Exception as exc:  # a tool bug must never kill the loop
@@ -706,6 +717,8 @@ class Agent:
         self.busy = True
         self._cancel.clear()
         self.ctx.state["cancel"].clear()
+        if not synthetic:
+            self.ctx.state.pop("ssh_refused", None)   # you wrote again: a refused login may be tried again
         if not self.title and not synthetic:
             self.title = " ".join(text.split())[:60]
         if self.mode == "plan" and not synthetic:

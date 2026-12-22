@@ -220,7 +220,8 @@ folder, it goes back to the folder it was saved in.
 | `/vision` | vision encoder status; `ram`, `vram` or `off` changes it and restarts the server |
 | `/stream` | the raw text the server has sent for the current reply |
 | `/prompts` | list the prompt files; `edit`, `reset`, `undo`, `reload` |
-| `/forget-password` | drop a remembered sudo password |
+| `/forget-password` | drop the remembered sudo and SSH passwords |
+| `/ssh user@host[:path]` | move the whole session to another machine: every tool works there; `/ssh off` comes back, `/ssh status` |
 | `!<command>` | run a shell command yourself; it is not sent to the model |
 
 ### Plan, then build
@@ -255,6 +256,7 @@ to work in a codebase, and what machine it is running on. Project files such as 
 When DuckDuckGo rate-limits automated searches (an HTTP 202 anti-bot page), `web_search` says so plainly instead of returning a silent empty result, retries once, and falls back to your SearXNG (`web.searxng_url`) when one is set. To use SearXNG as the primary engine: `trismegistus --set web.search_backend=searxng`.
 | `package_info`, `read_docs`, `github` | current versions from PyPI, npm and crates.io; library documentation; GitHub repositories, files and release notes |
 | `todo_list`, `notes`, `memory` | track multi-step work; keep notes about the project and about you (see [Memory](#memory-across-sessions)) |
+| `ssh`, `remote` | run commands on another machine and copy files over one connection that stays open; or move the whole session there (see [Other machines](#other-machines-ssh)) |
 | `clarify` | ask you a question with choices |
 | `skill_view`, `skill_manage` | use and maintain saved skills |
 | `browser` | a page that stays open: click, type, choose, scroll, go back (Lightpanda, else Chromium) |
@@ -262,6 +264,23 @@ When DuckDuckGo rate-limits automated searches (an HTTP 202 anti-bot page), `web
 
 Tools you don't need can be switched off with `agent.disabled_tools`. They are then removed from
 the tool list and from the prompt, which saves context.
+
+### Other machines (SSH)
+
+Ask for something on another machine ("on steam@my-console, check the disk space") and the model uses its
+`ssh` tool. You approve the machine once per session. If it wants a password, you type it in a masked box:
+it never reaches the model, a file or a command line. The connection then stays open and is reused by every
+later call, with the working directory and exported variables kept; it is reopened if it drops (without
+asking again if you ticked "Remember") and closed when you quit. `terminal` and the file tools keep working
+on your own computer, and files can be copied both ways.
+
+A rejected password is asked for once more, then the model has to stop until you write again: many systems
+lock the account after three wrong tries. Commands that type an SSH password themselves (`sshpass`,
+`pexpect` scripts) are refused and pointed to this tool. Your keys and `~/.ssh/config` work as usual; the
+other machine needs `bash` and `base64`. `sudo` there cannot ask for a password.
+
+`/ssh user@host[:path]` is for working in a project that lives on the other machine: all tools, files
+included, then act there (needs `sshfs`). The `ssh` tool is not available on Windows.
 
 ### Helpers (delegate)
 

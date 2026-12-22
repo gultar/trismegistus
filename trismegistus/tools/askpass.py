@@ -47,6 +47,7 @@ class _Bridge:
         self.sock = self.dir / "s"
         self.helper = self.dir / "askpass"
         self.remembered: str | None = None
+        self.last = ""                     # what the last request got: "given" or "cancelled"
         self.lock = threading.Lock()
         # Created from a tool thread, which carries the UI's context (Textual's active app). The
         # socket thread does not, so prompts are raised inside a copy of this context.
@@ -68,6 +69,7 @@ class _Bridge:
                             bridge.ctx.ask_secret, prompt, bridge.ctx.state.get("current_command", ""))
                         if answer is not None and remember:
                             bridge.remembered = answer
+                bridge.last = "cancelled" if answer is None else "given"
                 if answer is None:
                     self.wfile.write(b"NO\n")
                 else:
@@ -112,6 +114,7 @@ def forget(ctx) -> None:
     bridge = ctx.state.get("askpass")
     if bridge is not None:
         bridge.remembered = None
+    ctx.state.pop("ssh_secrets", None)
 
 
 def close(ctx) -> None:

@@ -36,6 +36,11 @@ class UI:
         return self.password, False
 
 
+async def _ssh_done(app):
+    while any(w.group == "ssh" for w in app.workers):
+        await asyncio.sleep(0.05)
+
+
 def _call(name, args, n=[0]):
     n[0] += 1
     return ToolCall(id=f"c{n[0]}", name=name, arguments=json.dumps(args), parsed=args)
@@ -165,13 +170,16 @@ def test_ssh_command_in_the_tui(tmp_path, monkeypatch):
             orig = app._line
             monkeypatch.setattr(app, "_line", lambda text, tone="info": (lines.append(text), orig(text, tone)))
             await app._command(f"/ssh {HOST}:proj")
+            await _ssh_done(app)
             await pilot.pause()
             assert remote.active(app.agent.ctx) is not None and any("Connected to" in ln for ln in lines)
             assert remote.header_cwd(app.agent.ctx).endswith("/proj")
             assert "REMOTE MACHINE" in app.agent.messages[0]["content"]
             await app._command("/ssh status")
+            await _ssh_done(app)
             assert any("connection up" in ln for ln in lines)
             await app._command("/ssh off")
+            await _ssh_done(app)
             await pilot.pause()
             assert remote.active(app.agent.ctx) is None and app.agent.ctx.cwd == str(tmp_path)
             assert "REMOTE MACHINE" not in app.agent.messages[0]["content"]

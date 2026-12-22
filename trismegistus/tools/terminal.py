@@ -78,6 +78,28 @@ def dangerous_reason(command: str) -> str | None:
     return None
 
 
+_SSH_SCRIPT = re.compile(r"""pexpect\.spawn\w*\(\s*[rfbu]*["']+\s*ssh\b|pexpect\.pxssh|\bpxssh\(""")
+
+
+def ssh_workaround(command: str, cwd: str) -> bool:
+    """A command that types an SSH password by itself: sshpass, or Python driving ssh with pexpect, on the
+    command line or in a script it runs."""
+    if re.search(r"(?:^|[\s;&|(])sshpass\s+-", command) or _SSH_SCRIPT.search(command):
+        return True
+    dirs = [Path(cwd), *(Path(cwd) / os.path.expanduser(m.strip("'\"")) for m in
+                         re.findall(r"\bcd\s+('[^']+'|\"[^\"]+\"|[^\s;&|]+)", command))]
+    for name in re.findall(r"('[^']+\.py'|\"[^\"]+\.py\"|[^\s;&|'\"]+\.py)(?!\w)", command):
+        for d in dirs:
+            f = d / os.path.expanduser(name.strip("'\""))
+            try:
+                if f.is_file() and f.stat().st_size < 200_000 and \
+                        _SSH_SCRIPT.search(f.read_text(encoding="utf-8", errors="replace")):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def _session_dir(ctx: ToolContext) -> Path:
     d = ctx.home / "scratch" / ctx.session_id
     d.mkdir(parents=True, exist_ok=True)
@@ -230,6 +252,9 @@ def clean(text: str) -> str:
 
 def _hints(output: str, code: int) -> list[str]:
     hints = []
+    if re.search(r"Permission denied \([\w,-]*(password|keyboard-interactive)", output):
+        hints.append("That machine wants a password, which terminal cannot give it. Use the ssh tool: the user types "
+                     "it in a masked box and the connection stays open. Do not retry this command.")
     if "incorrect password" in output or "Sorry, try again" in output:
         hints.append("The sudo password was wrong. Ask the user before trying sudo again.")
     elif "no password was provided" in output:
@@ -312,13 +337,16 @@ def _python_env(ctx: ToolContext, command: str, workdir: str | None) -> tuple[st
     return pyenv.prepare(bool(ctx.cfg.get_path("agent.auto_venv", True)), command, Path(workdir or ctx.cwd))
 
 
-def run_foreground(ctx: ToolContext, command: str, timeout: int, workdir: str | None) -> str:
-    persist = not workdir
+def run_foreground(ctx: ToolContext, command: str, timeout: int, workdir: str | None,
+                   argv: list[str] | None = None) -> str:
+    """*argv*: run this instead of *command* in the local shell (the ssh tool); the local working
+    directory then stays as it is."""
+    persist = not workdir and argv is None
     ctx.state["current_command"] = command
-    command, venv, venv_note = _python_env(ctx, command, workdir)
+    command, venv, venv_note = (command, None, "") if argv else _python_env(ctx, command, workdir)
     if venv_note:
         ctx.progress(venv_note + "\n")
-    proc = subprocess.Popen(_argv(ctx, command, workdir, persist, venv),
+    proc = subprocess.Popen(argv or _argv(ctx, command, workdir, persist, venv),
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                             env=_env(ctx), **oscompat.new_group_kwargs())
     ctx.state.setdefault("tool_pids", set()).add(proc.pid)
@@ -418,7 +446,8 @@ def run_foreground(ctx: ToolContext, command: str, timeout: int, workdir: str | 
 
 # ── background processes ─────────────────────────────────────────────────
 class BgProcess:
-    def __init__(self, ctx: ToolContext, command: str, workdir: str | None, notify, ):
+    def __init__(self, ctx: ToolContext, command: str, workdir: str | None, notify,
+                 argv: list[str] | None = None):
         self.id = "proc_" + uuid.uuid4().hex[:12]
         self.command = command
         self.started = time.time()
@@ -426,8 +455,8 @@ class BgProcess:
         self.poll_offset = 0
         self.notified_patterns: set[str] = set()
         fh = open(self.log, "wb")
-        command, venv, _ = _python_env(ctx, command, workdir)
-        self.popen = subprocess.Popen(_argv(ctx, command, workdir, False, venv),
+        command, venv, _ = (command, None, "") if argv else _python_env(ctx, command, workdir)
+        self.popen = subprocess.Popen(argv or _argv(ctx, command, workdir, False, venv),
                                       stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.PIPE,
                                       env=_env(ctx), **oscompat.new_group_kwargs())
         fh.close()
@@ -500,6 +529,7 @@ def kill_all(ctx: ToolContext) -> None:
     from .. import remote as _remote
     if _remote.active(ctx) is not None:
         _remote.disconnect(ctx)
+    _remote.close_links(ctx)
     from . import askpass
     askpass.close(ctx)
 

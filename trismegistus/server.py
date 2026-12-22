@@ -100,6 +100,21 @@ def _mem_total() -> int:
     return int(oscompat.meminfo().get("MemTotal", 0))
 
 
+_APPS_BASELINE: int | None = None    # last measurement taken while no llama-server was running
+
+
+def _gtt_used() -> int:
+    """System RAM lent to AMD GPUs (bytes). A model on a GPU that shares the RAM (PS5, APUs) is here:
+    it counts as used memory but belongs to no process."""
+    n = 0
+    for f in Path("/sys/class/drm").glob("card*/device/mem_info_gtt_used"):
+        try:
+            n += int(f.read_text())
+        except (OSError, ValueError):
+            continue
+    return n
+
+
 def _apps_ram() -> int:
     """RAM your desktop and apps use right now, in bytes (0 when unknown). Not the page cache: a
     memory-mapped model shows up there, so system monitors leave it out of "used". Not llama-server
@@ -109,6 +124,8 @@ def _apps_ram() -> int:
     if not total or not avail:
         return 0
     used = total - avail
+    global _APPS_BASELINE
+    serving = False
     if oscompat.IS_LINUX:
         for entry in os.listdir("/proc"):
             if not entry.isdigit():
@@ -116,12 +133,20 @@ def _apps_ram() -> int:
             try:
                 if Path(f"/proc/{entry}/comm").read_text().strip() != "llama-server":
                     continue
+                serving = True
                 for line in Path(f"/proc/{entry}/status").read_text().splitlines():
                     if line.startswith("RssAnon:"):
                         used -= int(line.split()[1]) * 1024
             except (OSError, ValueError, IndexError):
                 continue
-    return max(0, used)
+    if not serving:
+        _APPS_BASELINE = max(0, used)
+        return _APPS_BASELINE
+    # A server is up: its model may sit in shared GPU memory, which is not in RssAnon. Use what was
+    # measured before it started; without that, take the GPU's share of the RAM out.
+    if _APPS_BASELINE is not None:
+        return _APPS_BASELINE
+    return max(0, used - _gtt_used())
 
 
 @functools.lru_cache(maxsize=8)

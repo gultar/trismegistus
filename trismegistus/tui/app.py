@@ -54,7 +54,7 @@ HELP = """Commands
   /vision [ram|vram|off]  vision encoder (screenshots): where it runs, or off; restarts llama-server
   /telegram [on|off|setup|forget]  use this session from Telegram too (status without an argument)
   /server handoff   give the GPU back to the server(s) it stopped (server.stop_others); your next message takes it back
-  /forget-password  drop a sudo password you chose to remember
+  /forget-password  drop the sudo / SSH passwords you chose to remember
   /helpers [stop]   the helper models (delegate) and their running tasks · stop: stop those tasks
   /stream           what llama-server has sent for the current reply (raw; also tail -f ~/.trismegistus/logs/stream.log)
   /plan [task]      plan mode: the model investigates and writes a plan, changes nothing   /plan off  leave it
@@ -568,7 +568,7 @@ class HermesApp(App):
     def _ev_tool_end(self, id: str, name: str, result: str, ok: bool, duration: float) -> None:
         if card := self.cards.pop(id, None):
             card.finish(result, ok, duration)
-        if name in ("terminal", "process_manage"):
+        if name in ("terminal", "ssh", "process_manage"):
             self._refresh_sidebar()
 
     # a helper working in the background (delegate): its own live card, wherever the chat is
@@ -816,15 +816,19 @@ class HermesApp(App):
         return verdict
 
     async def ask_secret(self, prompt: str, command: str) -> tuple:
+        ssh = command.startswith("ssh ")
+        kind = "SSH" if ssh else "sudo"
         if self.telegram and self.telegram.active and (self._remote_run or self.headless):
             # a sudo password is never asked for through the chat
-            await self.telegram.send("🔒 This command needs your sudo password, which is only ever typed at the "
+            await self.telegram.send(f"🔒 This command needs your {kind} password, which is only ever typed at the "
                                      f"computer, so it was refused:\n{command[:500]}")
             return None, False
         if self.telegram and self.telegram.active:
-            await self.telegram.send("🔒 Waiting for your sudo password at the computer (it is never asked for here).")
+            await self.telegram.send(f"🔒 Waiting for your {kind} password at the computer (it is never asked for here).")
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        self.push_screen(SecretScreen(prompt, command),
+        screen = (SecretScreen(prompt, command, send="Connect", placeholder="Password (hidden; goes to ssh only, never "
+                               "to the model)") if ssh else SecretScreen(prompt, command))
+        self.push_screen(screen,
                          lambda v: fut.done() or fut.set_result(v if v else (None, False)))
         return await fut
 
@@ -1137,7 +1141,8 @@ class HermesApp(App):
         cmd, arg = cmd.lower(), arg.strip()
         if cmd == "ssh":   # work on a remote machine (trismegistus/remote.py)
             from . import sshcmd
-            await sshcmd.command(self, arg)
+            # a worker, not awaited: the password box needs this handler to be over to receive its keys
+            self.run_worker(sshcmd.command(self, arg), group="ssh")
             return
         if cmd in ("skin", "skins", "style", "styles"):
             from . import skins as _skins
@@ -1349,7 +1354,7 @@ class HermesApp(App):
         elif cmd in ("forget-password", "forgetpw"):
             from ..tools import askpass
             askpass.forget(self.agent.ctx)
-            self._line("Forgot the remembered sudo password.", "ok")
+            self._line("Forgot the remembered passwords.", "ok")
         elif cmd == "yolo":
             self.action_toggle_yolo()
         elif cmd == "memory":
