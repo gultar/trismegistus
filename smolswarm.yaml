@@ -1,0 +1,79 @@
+# SmolSwarm-9B for the swarm test build (Hugging Face's swarm model, a Qwen3.5-9B fine-tune):
+#   trismeg-swarm --config /home/gultar/.trismegistus/smolswarm.yaml
+# Your session (the coordinator) and the swarm members all run on it, as pi-swarm does: one
+# llama-server with 4 slots (coordinator + 3 members at once) sharing one 131k-token KV cache.
+# Qwen4's server (port 8092) is stopped while this runs and started again when you quit.
+#
+# Memory (from the GGUF: 32 layers of ~127 MiB, only every 4th has attention, 4 KV heads x 256):
+#   GPU: the last 12 layers (1,524 MiB) + their KV cache (3 attention layers: 816 MiB at 131k, q8_0)
+#        + recurrent state (75 MiB) = 2.4 GiB, plus the compute buffer and CUDA's own use (my
+#        estimate: 0.5-0.8 GiB, not measured): about 3 GiB of the 4 GiB card.
+#   RAM: the other 20 layers, the output and embeddings (~3.9 GiB) + their KV cache (~1.4 GiB).
+# If llama-server runs out of GPU memory, Trismegistus steps the context down by itself; to try
+# more layers on the GPU, raise gpu_layers (each layer adds 127 MiB, plus 272 MiB at every 4th).
+model:
+  name: SmolSwarm-9B
+  base_url: auto
+  max_tokens: 16384
+  # the model card's sampling, thinking off
+  temperature: 1.0
+  top_p: 1.0
+  top_k: 40
+  min_p: 0.0
+  presence_penalty: 0.0
+  thinking: false
+server:
+  stop_others:
+  - 8091
+  - 8092
+  autostart: true
+  stop_on_exit: true
+  binary: /home/gultar/src/llama.cpp-qwen4/build/bin/llama-server
+  model_path: /home/gultar/Documents/models/SmolSwarm-9B-Q4_K_M.gguf
+  host: 127.0.0.1
+  port: 8093
+  gpu_layers: 12
+  n_cpu_moe: 0
+  ctx_size: 90000
+  flash_attn: 'on'
+  cache_type_k: q4_0
+  cache_type_v: q4_0
+  threads: 6
+  parallel: 4
+  extra_args:
+  - --kv-unified
+  - --ctx-checkpoints
+  - '4'
+  - -ub
+  - '1024'
+  terminal: none
+  health_timeout: 600
+  mmproj: none
+agent:
+  # the coordinator writes no code: its own conversation stays small, leaving the shared cache
+  # to the members (3 x 24k)
+  compact_at: 50000
+  max_iterations: 150
+  keep_recent_tokens: 12000
+  approvals: smart
+  tool_output_chars: 20000
+  read_chars: 60000
+  terminal_timeout: 180
+web:
+  search_backend: searxng
+  searxng_url: http://127.0.0.1:8888
+ui:
+  skin_symbols: basic
+  skin: smaragdina
+  show_thinking: true
+  theme: hermes
+skills:
+  extra_dirs: []
+loop_guard:
+  enabled: false        # it would replace the card's sampling (and SmolSwarm does not think)
+swarm:
+  endpoint: main        # the members use this same server
+  thinking: inherit     # off, like the session
+  max_active_turns: 3   # 3 member turns at once (the 4th slot is the coordinator's)
+  member_context: 24000
+  max_reply_tokens: 8192
